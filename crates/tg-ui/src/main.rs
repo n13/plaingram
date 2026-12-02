@@ -57,10 +57,13 @@ fn open(backend: Rc<dyn Backend>, events: Events, cx: &mut App) -> Result<()> {
 
 actions!(plaingram, [Quit, Hide]);
 
-/// The app menu with the shortcuts Mac users expect: Cmd-H hides plaingram, Cmd-Q (Ctrl-Q on Linux) quits it.
+/// The app menu with the shortcuts Mac users expect: Cmd-H hides plaingram, Cmd-Q (Ctrl-Q on Linux) quits it, and Cmd-C
+/// (Ctrl-C) copies text selected in a message.
 pub(crate) fn app_menu(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Hide, cx| cx.hide());
+    let copy = if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" };
+    cx.bind_keys([KeyBinding::new(copy, app::CopySelection, Some(app::MESSAGES))]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-h", Hide, None)]);
     #[cfg(target_os = "linux")]

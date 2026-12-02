@@ -8,8 +8,9 @@ use gpui_kit::base::Root;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, ExternalPaths, FileDropEvent, FontFeatures, HeadlessAppContext,
-    Image, ImageFormat, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement as _, PlatformInput, Render, Styled as _, Window, WindowHandle, black, div, point, px, size, white,
+    Image, ImageFormat, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, PlatformInput, Render, Styled as _, Window, WindowHandle, black, div, point, px,
+    size, white,
 };
 use tg_core::{AuthStep, Demo, Event, SafeContent, SafeReaction, Sender, sanitize};
 
@@ -265,11 +266,39 @@ fn click(cx: &mut HeadlessAppContext, window: WindowHandle<Root>, x: f32, y: f32
 
 /// Presses and releases `button` without letting the app process the events that follow.
 fn press(cx: &mut HeadlessAppContext, window: WindowHandle<Root>, button: MouseButton, x: f32, y: f32) {
-    let (position, modifiers, click_count) = (point(px(x), px(y)), Modifiers::default(), 1);
+    press_times(cx, window, button, (x, y), 1);
+}
+
+/// The `click_count`th press in a row at `at`, as in a double or triple click.
+fn press_times(
+    cx: &mut HeadlessAppContext,
+    window: WindowHandle<Root>,
+    button: MouseButton,
+    at: (f32, f32),
+    click_count: usize,
+) {
+    drag(cx, window, button, at, at, click_count);
+}
+
+/// Presses `button` at `from`, moves to `to` holding it and releases it there.
+fn drag(
+    cx: &mut HeadlessAppContext,
+    window: WindowHandle<Root>,
+    button: MouseButton,
+    from: (f32, f32),
+    to: (f32, f32),
+    click_count: usize,
+) {
+    let (from, to, modifiers) = (point(px(from.0), px(from.1)), point(px(to.0), px(to.1)), Modifiers::default());
     cx.update_window(window.into(), |_, window, cx| {
-        let down = MouseDownEvent { button, position, modifiers, click_count, first_mouse: false };
+        let down = MouseDownEvent { button, position: from, modifiers, click_count, first_mouse: false };
         window.dispatch_event(PlatformInput::MouseDown(down), cx);
-        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
+        if to != from {
+            let moved = MouseMoveEvent { position: to, pressed_button: Some(button), modifiers };
+            window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+        }
+        let up = MouseUpEvent { button, position: to, modifiers, click_count };
+        window.dispatch_event(PlatformInput::MouseUp(up), cx);
     })
     .unwrap();
 }
@@ -449,9 +478,10 @@ fn long_chat_names_end_in_an_ellipsis_clear_of_the_unread_count() {
     screenshot(&mut cx, window, "switcher-long-name");
 }
 
-/// Cmd-V in the message box attaches a copied image, such as a screenshot, with a preview; text still pastes as text.
+/// Cmd-V in the message box attaches a copied image, such as a screenshot, with a preview; text still pastes as text,
+/// line breaks and all. Shift-Enter starts a new line and Enter sends.
 #[test]
-fn pasted_images_are_attached_and_text_pastes_as_text() {
+fn pasted_images_are_attached_and_text_pastes_with_its_line_breaks() {
     let mut cx = headless();
     let (window, app) = open_demo(&mut cx, true);
     open_chat(&mut cx, &app, GROUP_CHAT);
@@ -464,17 +494,65 @@ fn pasted_images_are_attached_and_text_pastes_as_text() {
     let image = Image::from_bytes(ImageFormat::Png, png);
     cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
     key(&mut cx, window, "cmd-v");
-    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("Summit!".into())));
-    key(&mut cx, window, "cmd-v");
+    for text in ["Summit!\n\nWhat a view", "#plaingram"] {
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text.into())));
+        key(&mut cx, window, "cmd-v");
+        key(&mut cx, window, "shift-enter");
+    }
+    const CAPTION: &str = "Summit!\n\nWhat a view\n#plaingram";
     cx.update(|cx| {
         let app = app.read(cx);
         assert_eq!(app.attachments, [Attachment::Pasted(Arc::new(image))]);
-        assert_eq!(app.compose.read(cx).value(), "Summit!");
+        assert_eq!(app.compose.read(cx).value(), format!("{CAPTION}\n"));
     });
     screenshot(&mut cx, window, "paste");
-    click(&mut cx, window, 1068., 698.);
+    key(&mut cx, window, "enter");
     let sent = cx.update(|cx| app.read(cx).messages.last().unwrap().content.clone());
-    assert!(matches!(&sent, SafeContent::Photo { caption, .. } if caption.to_string() == "Summit!"), "{sent:?}");
+    assert!(matches!(&sent, SafeContent::Photo { caption, .. } if caption.to_string() == CAPTION), "{sent:?}");
+    assert!(cx.update(|cx| app.read(cx).compose.read(cx).value().is_empty()), "Enter sends without a new line");
+    draw(&mut cx, window);
+    screenshot(&mut cx, window, "paste-sent");
+}
+
+/// Message text selects like text elsewhere: drag across it, double-click a link to take it whole, triple-click for all
+/// of it. Cmd-C copies the selection, Copy in the right-click menu the selection or else the whole message, and what is
+/// copied is what is shown, with look-alike letters replaced.
+#[test]
+fn message_text_selects_and_copies() {
+    let mut cx = headless();
+    cx.update(crate::app_menu);
+    let (window, app) = open_demo(&mut cx, true);
+    open_chat(&mut cx, &app, GROUP_CHAT);
+    draw(&mut cx, window);
+    let copied = |cx: &mut HeadlessAppContext| {
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())).unwrap_or_default()
+    };
+    const PAY_HERE: (f32, f32) = (332., 237.);
+    press_times(&mut cx, window, MouseButton::Left, (480., PAY_HERE.1), 2);
+    draw(&mut cx, window);
+    screenshot(&mut cx, window, "select-link");
+    key(&mut cx, window, "cmd-c");
+    assert_eq!(copied(&mut cx), "paypa?.com/cabin", "a double click takes the link");
+    drag(&mut cx, window, MouseButton::Left, PAY_HERE, (390., PAY_HERE.1), 1);
+    key(&mut cx, window, "cmd-c");
+    let dragged = copied(&mut cx);
+    assert!(dragged.starts_with("Pay h") && !dragged.contains("paypa"), "a drag takes what it passed: {dragged:?}");
+    press_times(&mut cx, window, MouseButton::Left, PAY_HERE, 3);
+    key(&mut cx, window, "cmd-c");
+    assert_eq!(copied(&mut cx), "Pay here: paypa?.com/cabin", "a triple click takes all");
+    const PACKING_LIST: (f32, f32) = (380., 462.);
+    press(&mut cx, window, MouseButton::Right, PACKING_LIST.0, PACKING_LIST.1);
+    cx.run_until_parked();
+    draw(&mut cx, window);
+    screenshot(&mut cx, window, "copy-menu");
+    click(&mut cx, window, PACKING_LIST.0 + 40., PACKING_LIST.1 + 15.);
+    let packing_list = cx.update(|cx| {
+        app.read(cx).messages.iter().find_map(|m| match &m.content {
+            SafeContent::Text(text) if text.to_string().starts_with("Packing") => Some(text.to_string()),
+            _ => None,
+        })
+    });
+    assert_eq!(Some(copied(&mut cx)), packing_list, "Copy with nothing selected in the message copies all of it");
 }
 
 /// Cmd-K lists the chats opened last first. Typing keeps names that start with the text, then names that contain it.
@@ -863,7 +941,7 @@ fn reacting_from_the_chips_or_the_menu() {
         cx.run_until_parked();
     };
     let thumbs_up = [reaction("\u{1F44D}", 1, true)];
-    pick(&mut cx, CAPTION, (480., 404.), (505., 427.), "react-picker");
+    pick(&mut cx, CAPTION, (480., 428.), (505., 427.), "react-picker");
     assert!(cx.update(|cx| app.read(cx).confirming.is_none()), "picking closes the dialog");
     assert_eq!(shown(&mut cx, TRAIL_MAP).last(), thumbs_up.last(), "and reacts");
     pick(&mut cx, (440., 657.), (470., 648.), (497., 682.), "react-picker-bottom");

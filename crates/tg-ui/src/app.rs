@@ -14,7 +14,7 @@ use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::notification::Notification;
@@ -31,7 +31,7 @@ use tg_core::{
 };
 
 use crate::bench;
-use crate::safe_text::{handle_font, name_label, safe_text, warning};
+use crate::safe_text::{handle_font, name_label, safe_text, selected_text, warning};
 use crate::settings::Settings;
 use crate::theme::{Palette, THEMES};
 
@@ -54,6 +54,8 @@ const QR_STEPS: [&str; 3] =
 const QR_SIZE: f32 = 240.;
 /// Logical pixels of an attached photo's preview.
 const ATTACHMENT_SIZE: f32 = 96.;
+/// The message box grows with its text up to this many lines, then scrolls.
+const COMPOSE_MAX_ROWS: usize = 8;
 const SWITCHER_WIDTH: f32 = 480.;
 /// How far below the title bar a dialog sits.
 const MODAL_TOP: f32 = 60.;
@@ -93,7 +95,7 @@ pub struct Plaingram {
     account: Option<(i64, SafeText)>,
     login: Entity<InputState>,
     api_hash: Entity<InputState>,
-    pub(crate) compose: Entity<InputState>,
+    pub(crate) compose: Entity<TextareaState>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     users: HashMap<i64, SafeUser>,
     pub(crate) chats: HashMap<i64, SafeChat>,
@@ -132,6 +134,9 @@ pub struct Plaingram {
     /// Groups where this account may delete all messages of a member and ban them.
     moderated: HashSet<i64>,
     overlay_focus: FocusHandle,
+    pub(crate) selection: Option<Selection>,
+    /// Taken by message text when clicked, so that Cmd-C copies the selection rather than from the message box.
+    messages_focus: FocusHandle,
     /// The user whose profile is open beside the chat.
     pub(crate) profile: Option<i64>,
     pub(crate) profiles: HashMap<i64, SafeProfile>,
@@ -171,6 +176,34 @@ impl Attachment {
             Self::File(file) => Upload::File(file),
             Self::Pasted(image) => Upload::Pasted(Arc::unwrap_or_clone(image).bytes),
         }
+    }
+}
+
+actions!(plaingram, [CopySelection]);
+
+/// The key context of message text, where Cmd-C copies the selection.
+pub(crate) const MESSAGES: &str = "Messages";
+
+/// Text selected with the mouse in one message: byte offsets of where it went down and where it is now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Selection {
+    message_id: i64,
+    anchor: usize,
+    head: usize,
+}
+
+impl Selection {
+    fn range(self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+}
+
+/// The text of a message, or a photo's caption, which can be selected and copied.
+fn text_of(content: &SafeContent) -> Option<&SafeText> {
+    match content {
+        SafeContent::Text(text) => Some(text),
+        SafeContent::Photo { caption, .. } if !caption.is_empty() => Some(caption),
+        _ => None,
     }
 }
 
@@ -246,24 +279,15 @@ impl Plaingram {
         theme.apply(cx);
         let login = cx.new(|cx| InputState::new(window, cx));
         let api_hash = cx.new(|cx| InputState::new(window, cx).placeholder("API hash").masked(true));
-        let compose = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
+        let compose = cx.new(|cx| {
+            TextareaState::new(window, cx).auto_grow(1, COMPOSE_MAX_ROWS).submit_on_enter(true).placeholder("Message")
+        });
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
-        let on_enter = |action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            move |this: &mut Self,
-                  _: &Entity<InputState>,
-                  event: &InputEvent,
-                  window: &mut Window,
-                  cx: &mut Context<Self>| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    action(this, window, cx);
-                }
-            }
-        };
         let app = cx.weak_entity();
         let subscriptions = [
-            cx.subscribe_in(&login, window, on_enter(Self::submit_login)),
-            cx.subscribe_in(&api_hash, window, on_enter(Self::submit_login)),
-            cx.subscribe_in(&compose, window, on_enter(Self::send)),
+            cx.subscribe_in(&login, window, Self::on_enter(Self::submit_login)),
+            cx.subscribe_in(&api_hash, window, Self::on_enter(Self::submit_login)),
+            cx.subscribe_in(&compose, window, Self::on_enter(Self::send)),
             cx.observe(&scroller, |this, _, cx| this.prefetch(cx)),
             cx.intercept_keystrokes(move |event, window, cx| {
                 if event.keystroke.key == "k" && event.keystroke.modifiers == Modifiers::secondary_key(cx) {
@@ -330,6 +354,8 @@ impl Plaingram {
             confirming: None,
             moderated: HashSet::new(),
             overlay_focus: cx.focus_handle(),
+            selection: None,
+            messages_focus: cx.focus_handle(),
             profile: None,
             profiles: HashMap::new(),
             account_info: HashMap::new(),
@@ -548,6 +574,17 @@ impl Plaingram {
         self.auth = Some(step);
     }
 
+    /// Runs `action` when Enter is pressed in an input; in the message box Shift-Enter starts a new line instead.
+    fn on_enter<S: 'static>(
+        action: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> impl Fn(&mut Self, &Entity<S>, &InputEvent, &mut Window, &mut Context<Self>) {
+        move |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                action(this, window, cx);
+            }
+        }
+    }
+
     fn submit_login(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let value = self.login.read(cx).value().to_string();
         match &self.auth {
@@ -611,6 +648,7 @@ impl Plaingram {
     fn clear_history(&mut self, topic: Option<i32>, cx: &mut Context<Self>) {
         self.topic = topic;
         self.messages.clear();
+        self.selection = None;
         self.older = Older::Available;
         self.viewed = 0;
         self.replies.clear();
@@ -852,6 +890,52 @@ impl Plaingram {
         self.attachments.extend(pasted);
         cx.notify();
         taken
+    }
+
+    fn message_text(&self, message_id: i64) -> Option<String> {
+        let message = self.messages.iter().find(|message| message.id == message_id)?;
+        text_of(&message.content).map(ToString::to_string)
+    }
+
+    /// Starts a selection at byte `at` of a message's text: a click places it, a double click takes the run between
+    /// spaces there, such as a link, and a triple click all of the text.
+    fn select(&mut self, message_id: i64, at: usize, clicks: usize, cx: &mut Context<Self>) {
+        let Some(text) = self.message_text(message_id) else {
+            return tracing::error!("cannot select in message {message_id}: it has no text");
+        };
+        if !text.is_char_boundary(at) {
+            return tracing::error!("cannot select in message {message_id} at byte {at}: its text changed");
+        }
+        let (anchor, head) = match clicks {
+            1 => (at, at),
+            2 => (
+                text[..at].char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(ix, c)| ix + c.len_utf8()),
+                text[at..].find(char::is_whitespace).map_or(text.len(), |ix| at + ix),
+            ),
+            _ => (0, text.len()),
+        };
+        self.selection = Some(Selection { message_id, anchor, head });
+        cx.notify();
+    }
+
+    fn extend_selection(&mut self, message_id: i64, to: usize, cx: &mut Context<Self>) {
+        if let Some(selection) = self.selection.as_mut().filter(|selection| selection.message_id == message_id) {
+            selection.head = to;
+            cx.notify();
+        }
+    }
+
+    /// Copies what is selected in the message, or all of its text when nothing is.
+    fn copy(&self, message_id: i64, cx: &mut App) {
+        let Some(text) = self.message_text(message_id) else {
+            return tracing::error!("cannot copy message {message_id}: it has no text");
+        };
+        let selected = self.selection.filter(|selection| selection.message_id == message_id).map(Selection::range);
+        let range = selected.filter(|range| !range.is_empty()).unwrap_or(0..text.len());
+        match text.get(range.clone()) {
+            Some(copied) => cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string())),
+            None => tracing::error!("cannot copy bytes {range:?} of message {message_id}: its text changed"),
+        }
     }
 
     fn pick_photos(&mut self, cx: &mut Context<Self>) {
@@ -1125,6 +1209,7 @@ impl Plaingram {
             .when(!self.attachments.is_empty(), |el| el.child(self.render_attachments(cx)))
             .child(
                 h_flex()
+                    .items_end()
                     .p_2()
                     .gap_2()
                     .border_t_1()
@@ -1139,7 +1224,7 @@ impl Plaingram {
                         }
                     }))
                     .child(
-                        Input::new(&self.compose)
+                        Textarea::new(&self.compose)
                             .flex_1()
                             .on_paste(move |clipboard, _, cx| app.update(cx, |this, cx| this.paste(clipboard, cx))),
                     )
@@ -1191,6 +1276,7 @@ impl Plaingram {
         let bubble = if message.outgoing { cx.theme().accent } else { cx.theme().secondary };
         let (download, chat_id, message_id, menu_app) =
             (download(&message.content, message.date, app), message.chat_id, message.id, app.clone());
+        let copyable = text_of(&message.content).is_some();
         let ban = match message.sender {
             Sender::User(user_id) if self.moderated.contains(&chat_id) && !self.is_me(user_id) => Some(user_id),
             _ => None,
@@ -1209,9 +1295,19 @@ impl Plaingram {
                     .bg(bubble)
                     .when(self.theme.glow, |el| el.shadow(vec![glow(cx.theme().primary)]))
                     .when_some(self.replies.get(&message.id), |el, reply| el.child(self.render_reply(reply, cx)))
-                    .child(self.render_content(&message.content, Some((app, message.date)), cx))
+                    .child(self.render_content(&message.content, Some((app, message)), cx))
                     .when(!message.reactions.is_empty(), |el| el.child(reactions(message, app, cx)))
                     .context_menu(move |menu, window, _| {
+                        let menu = match copyable {
+                            true => {
+                                let app = menu_app.clone();
+                                menu.item(
+                                    PopupMenuItem::new("Copy")
+                                        .on_click(move |_, _, cx| app.update(cx, |this, cx| this.copy(message_id, cx))),
+                                )
+                            }
+                            false => menu,
+                        };
                         let menu = match download.clone() {
                             Some(download) => {
                                 menu.item(PopupMenuItem::new("Download").on_click(move |_, _, cx| download(cx)))
@@ -1236,18 +1332,27 @@ impl Plaingram {
             .into_any_element()
     }
 
-    /// `message` is the app and the message date, which make photos open on click; reply quotes pass `None` and show
-    /// photos as a label.
-    fn render_content(&self, content: &SafeContent, message: Option<(&Entity<Self>, i32)>, cx: &App) -> AnyElement {
+    /// `message` is the app and the message, which make photos open on click and text selectable; reply quotes pass `None`
+    /// and show photos as a label.
+    fn render_content(
+        &self,
+        content: &SafeContent,
+        message: Option<(&Entity<Self>, &SafeMessage)>,
+        cx: &App,
+    ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        let text = |text: &SafeText| match message {
+            Some((app, message)) => self.render_selectable(text, message.id, app, cx).into_any_element(),
+            None => safe_text(text, cx).into_any_element(),
+        };
         match content {
-            SafeContent::Text(text) => safe_text(text, cx).into_any_element(),
+            SafeContent::Text(content) => text(content),
             SafeContent::Photo { photo, caption } => v_flex()
                 .gap_1()
                 .child(match message {
                     None => div().text_color(muted).child("[photo]").into_any_element(),
-                    Some((app, date)) => {
-                        let viewer = Viewer { photo: *photo, save_as: Some(photo_name(date)) };
+                    Some((app, message)) => {
+                        let viewer = Viewer { photo: *photo, save_as: Some(photo_name(message.date)) };
                         let app = app.clone();
                         div()
                             .id(("photo", photo.file_id.unsigned_abs() as usize))
@@ -1259,7 +1364,7 @@ impl Plaingram {
                             .into_any_element()
                     }
                 })
-                .when(!caption.is_empty(), |el| el.child(safe_text(caption, cx)))
+                .when(!caption.is_empty(), |el| el.child(text(caption)))
                 .into_any_element(),
             SafeContent::Service(text) => {
                 div().italic().text_color(muted).child(safe_text(text, cx)).into_any_element()
@@ -1278,6 +1383,39 @@ impl Plaingram {
                 label.into_any_element()
             }
         }
+    }
+
+    /// Message text the mouse selects; Cmd-C then copies the selection.
+    fn render_selectable(&self, text: &SafeText, message_id: i64, app: &Entity<Self>, cx: &App) -> Div {
+        let selection = self.selection.filter(|selection| selection.message_id == message_id).map(Selection::range);
+        // An edit can leave a selection outside the new text.
+        let selected = selection.filter(|range| text.to_string().get(range.clone()).is_some());
+        let text = selected_text(text, selected, cx);
+        let byte_at = |layout: TextLayout| move |position| layout.index_for_position(position).unwrap_or_else(|ix| ix);
+        let (down_at, moved_to) = (byte_at(text.layout().clone()), byte_at(text.layout().clone()));
+        let (copy_app, down_app, move_app) = (app.clone(), app.clone(), app.clone());
+        div()
+            .cursor_text()
+            .track_focus(&self.messages_focus)
+            .key_context(MESSAGES)
+            .on_action(move |_: &CopySelection, _, cx| {
+                copy_app.update(cx, |this, cx| {
+                    if let Some(selection) = this.selection.filter(|selection| !selection.range().is_empty()) {
+                        this.copy(selection.message_id, cx);
+                    }
+                })
+            })
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                let at = down_at(event.position);
+                down_app.update(cx, |this, cx| this.select(message_id, at, event.click_count, cx))
+            })
+            .on_mouse_move(move |event, _, cx| {
+                if event.dragging() {
+                    let to = moved_to(event.position);
+                    move_app.update(cx, |this, cx| this.extend_selection(message_id, to, cx))
+                }
+            })
+            .child(text)
     }
 
     fn render_reply(&self, reply: &SafeReply, cx: &App) -> Div {
