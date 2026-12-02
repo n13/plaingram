@@ -3,6 +3,12 @@ name: Build and release
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Release the next version of this level
+        type: choice
+        options: [patch, minor, major]
+        default: patch
   push:
     tags: ["v*"]
 
@@ -10,7 +16,34 @@ permissions:
   contents: read
 
 jobs:
+  # Run by hand, this bumps the version, commits and tags it on main, and the jobs below build and publish that tag.
+  # Pushes made with the workflow's token start no workflow run, so the release happens in this one.
+  version:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-tags: true
+
+      - name: Bump, commit, tag and push
+        id: bump
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          ./scripts/release.sh "$BUMP"
+
   build:
+    needs: version
+    if: ${{ !failure() && !cancelled() }}
+    env:
+      TAG: ${{ needs.version.outputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -22,6 +55,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG || github.ref }}
 
       - name: Install build tools
         run: |
@@ -52,16 +87,16 @@ jobs:
           key: ${{ steps.tdlib.outputs.cache-primary-key }}
 
       - name: Check the tag matches the version
-        if: github.ref_type == 'tag'
-        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+        if: env.TAG != ''
+        run: test "$TAG" = "v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
 
       - name: Test and build
         env:
-          PLAINGRAM_API_ID: ${{ startsWith(github.ref, 'refs/tags/') && secrets.PLAINGRAM_API_ID || '' }}
-          PLAINGRAM_API_HASH: ${{ startsWith(github.ref, 'refs/tags/') && secrets.PLAINGRAM_API_HASH || '' }}
+          PLAINGRAM_API_ID: ${{ env.TAG != '' && secrets.PLAINGRAM_API_ID || '' }}
+          PLAINGRAM_API_HASH: ${{ env.TAG != '' && secrets.PLAINGRAM_API_HASH || '' }}
         run: |
           if [ -z "$PLAINGRAM_API_ID" ]; then
-            if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ -n "$TAG" ]; then
               echo "::error::Release builds need the PLAINGRAM_API_ID and PLAINGRAM_API_HASH repository secrets"
               exit 1
             fi
@@ -86,13 +121,17 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [version, build]
+    if: ${{ !failure() && !cancelled() && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -103,5 +142,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --title "plaingram $GITHUB_REF_NAME" \
+          gh release create "$TAG" dist/* --title "plaingram $TAG" \
             --notes-file .github/release-notes.md --generate-notes

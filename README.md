@@ -61,7 +61,7 @@ cargo test --workspace               # includes a headless GPUI render of the de
 
 The screenshot test (macOS only) renders off-screen through Metal and writes `target/screenshots/*.png`; it needs no Screen Recording permission. With `PLAINGRAM_BENCH=1` plaingram scrolls the open chat up, logs how fast it draws, and quits: first unlocked from the display (frames rendered, laid out and painted back to back; the GPU's share is not included), then the frame rate shown on screen. Run it on the demo with `PLAINGRAM_BENCH=1 cargo run --release -p tg-ui --features demo`, or on your chats with `open --env PLAINGRAM_BENCH=1 target/release/plaingram.app` after `./scripts/bundle.sh`, with the window in front and the screen unlocked. The app logs to `~/Library/Logs/plaingram.log` on macOS and `~/.local/state/plaingram/plaingram.log` on Linux.
 
-To release, run `./scripts/release.sh` on a clean `main`: it bumps the patch version (or sets the one given, e.g. `./scripts/release.sh 0.2.0`), commits, tags and pushes, and the tag push builds and publishes the release. The workflow checks that the tag matches the version in `Cargo.toml`.
+To release, run the "Build and release" workflow from the Actions tab (Run workflow) and pick patch, minor or major: it bumps the version, commits and tags it on `main`, then builds and publishes that tag. `./scripts/release.sh` does the same from a clean local `main`: it bumps the patch version, or the level or version given (`./scripts/release.sh minor`, `./scripts/release.sh 0.2.0`), commits, tags and pushes, and the tag push builds and publishes the release. The workflow checks that the tag matches the version in `Cargo.toml`.
 
 ## License
 
