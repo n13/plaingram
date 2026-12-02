@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod app;
+mod bench;
 mod safe_text;
 #[cfg(all(test, target_os = "macos"))]
 mod screenshots;
@@ -77,6 +78,6 @@ fn start_backend() -> Result<(Rc<dyn Backend>, Events)> {
 
 #[cfg(feature = "demo")]
 fn start_backend() -> Result<(Rc<dyn Backend>, Events)> {
-    let (demo, events) = tg_core::Demo::start(false);
+    let (demo, events) = tg_core::Demo::start(bench::enabled());
     Ok((Rc::new(demo), events))
 }

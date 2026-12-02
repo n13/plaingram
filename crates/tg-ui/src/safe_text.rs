@@ -27,7 +27,7 @@ pub fn name_label(name: &SafeText, cx: &App) -> Div {
             .collect();
         warning(format!("{}: {}", group[0].0, graphemes.join(" ")), cx)
     });
-    h_flex().gap_2().child(safe_text(name, cx)).children(warnings)
+    h_flex().gap_2().child(div().min_w_0().child(safe_text(name, cx))).children(warnings.map(|w| w.flex_none()))
 }
 
 /// A red warning badge.

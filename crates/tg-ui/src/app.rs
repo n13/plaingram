@@ -30,6 +30,7 @@ use tg_core::{
     SafeUser, Sender, Upload, is_allowed, sanitize, skeleton,
 };
 
+use crate::bench;
 use crate::safe_text::{handle_font, name_label, safe_text, warning};
 use crate::settings::Settings;
 use crate::theme::{Palette, THEMES};
@@ -61,6 +62,8 @@ const MODAL_MARGIN: f32 = 8.;
 const CONFIRM_WIDTH: f32 = 440.;
 /// How strong and wide the halo around message bubbles is in themes that glow.
 const GLOW_ALPHA: f32 = 0.35;
+/// The frame rate in the title bar is quieter than the title.
+const FPS_ALPHA: f32 = 0.6;
 const GLOW_BLUR: f32 = 12.;
 /// How far the darkening at the edges reaches in themes that glow, and how dark it starts.
 const VIGNETTE_DEPTH: f32 = 160.;
@@ -149,6 +152,8 @@ pub struct Plaingram {
     settings_file: PathBuf,
     _subscriptions: [Subscription; 5],
     _tasks: [Task<()>; 2],
+    /// Scrolls and measures display speed when `PLAINGRAM_BENCH` is set.
+    _bench: Option<Task<()>>,
 }
 
 /// A photo for the next message.
@@ -338,6 +343,7 @@ impl Plaingram {
             settings_file,
             _subscriptions: subscriptions,
             _tasks: [events_task, clock],
+            _bench: bench::start(window, cx),
         };
         errors.iter().for_each(|error| this.show_error(error));
         this
@@ -1040,8 +1046,7 @@ impl Plaingram {
             .when(self.open_chat == Some(id), |el| el.bg(cx.theme().list_active))
             .hover(|style| style.bg(cx.theme().list_hover))
             .on_click(cx.listener(move |this, _, _, cx| this.open(id, cx)))
-            .child(chat_label(&self.chat_title(chat), self.chat_note(chat), cx).flex_1().min_w_0())
-            .when(chat.unread > 0, |el| el.child(pill(true, cx).child(chat.unread.to_string())))
+            .child(chat_label(&self.chat_title(chat), self.chat_note(chat), chat.unread, cx))
     }
 
     fn render_conversation(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1521,8 +1526,8 @@ impl Plaingram {
             .iter()
             .map(|id| {
                 let chat = &self.chats[id];
-                let (title, note) = (self.chat_title(chat), self.chat_note(chat));
-                CommandItem::new().child(move |_, cx| chat_label(&title, note.clone(), cx))
+                let (title, note, unread) = (self.chat_title(chat), self.chat_note(chat), chat.unread);
+                CommandItem::new().child(move |_, cx| chat_label(&title, note.clone(), unread, cx))
             })
             .collect();
         let app = cx.entity();
@@ -1666,6 +1671,12 @@ impl Plaingram {
     }
 }
 
+/// GPUI draws at most 30 fps while macOS saves energy, so the label says why.
+pub(crate) fn fps_label(frames: usize, cx: &App) -> String {
+    let why = if cx.power_mode() == PowerMode::LowPower { " (low power mode)" } else { "" };
+    format!("{frames} fps{why}")
+}
+
 impl Render for Plaingram {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.visible_rows.set(None);
@@ -1707,7 +1718,10 @@ impl Render for Plaingram {
                                 .gap_3()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .children(self.fps.as_ref().map(|frames| format!("{} fps", frames.len())))
+                                .children(self.fps.as_ref().map(|frames| {
+                                    let color = cx.theme().muted_foreground.opacity(FPS_ALPHA);
+                                    div().text_color(color).child(fps_label(frames.len(), cx))
+                                }))
                                 .child(
                                     Button::new("find")
                                         .ghost()
@@ -1891,11 +1905,16 @@ fn download(content: &SafeContent, date: i32, app: &Entity<Plaingram>) -> Option
     }
 }
 
-/// A chat's name with its badges, over what kind of chat it is.
-fn chat_label(title: &SafeText, note: String, cx: &App) -> Div {
-    v_flex()
-        .child(name_label(title, cx))
-        .child(handle_font(div().text_xs().text_color(cx.theme().muted_foreground).child(note), cx))
+/// A chat's name with its badges, over what kind of chat it is and how many messages are unread, each line cut short
+/// with an ellipsis.
+fn chat_label(title: &SafeText, note: String, unread: i32, cx: &App) -> Div {
+    let note = div().flex_1().min_w_0().text_xs().text_color(cx.theme().muted_foreground).child(note);
+    v_flex().flex_1().min_w_0().whitespace_nowrap().text_ellipsis().child(name_label(title, cx)).child(
+        h_flex()
+            .gap_2()
+            .child(handle_font(note, cx))
+            .when(unread > 0, |el| el.child(pill(true, cx).flex_none().child(unread.to_string()))),
+    )
 }
 
 /// `@username`, or `id 42` for someone without one.

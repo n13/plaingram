@@ -431,6 +431,24 @@ fn dropped_photos_are_attached_and_sent_with_the_caption() {
     screenshot(&mut cx, window, "attach-menu");
 }
 
+/// A name too long for the chat list ends in an ellipsis on its own line, clear of the unread count beside the handle.
+#[test]
+fn long_chat_names_end_in_an_ellipsis_clear_of_the_unread_count() {
+    let mut cx = headless();
+    let (window, app) = open_demo(&mut cx, true);
+    let title = sanitize("Managing Director Example.com | Chief Strategy Officer at Example Labs");
+    cx.update_window(window.into(), |_, window, cx| {
+        app.update(cx, |app, cx| app.apply(Event::ChatTitle { chat_id: ALICE, title }, window, cx))
+    })
+    .unwrap();
+    draw(&mut cx, window);
+    screenshot(&mut cx, window, "chat-list-long-name");
+    click(&mut cx, window, 1040., 16.);
+    type_in_switcher(&mut cx, window, &app, "manag");
+    draw(&mut cx, window);
+    screenshot(&mut cx, window, "switcher-long-name");
+}
+
 /// Cmd-V in the message box attaches a copied image, such as a screenshot, with a preview; text still pastes as text.
 #[test]
 fn pasted_images_are_attached_and_text_pastes_as_text() {

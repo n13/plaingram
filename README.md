@@ -37,7 +37,7 @@ I am pretty confident impersonation particularly becomes impossible with the las
 
 ## Download
 
-Releases for macOS (Apple Silicon) and Linux (x86_64) are on the [Releases page](../../releases), with install notes. They are built from the tagged source by GitHub Actions (`.github/workflows/release.yml`) and include plaingram's Telegram API ID, so they sign in right away. Sign-in shows a QR code to scan in Telegram on your phone (Settings > Devices), like the official desktop apps; "Log in using phone number" switches to a login code instead. Create your account and finish any email or registration steps in the official app first. Settings, the gear at the top right, shows the signed-in account, can show the frame rate (FPS) in the title bar, and logs out, which deletes the chats, photos and files TDLib stored for it.
+Releases for macOS (Apple Silicon) and Linux (x86_64) are on the [Releases page](../../releases), with install notes. They are built from the tagged source by GitHub Actions (`.github/workflows/release.yml`) and include plaingram's Telegram API ID, so they sign in right away. Sign-in shows a QR code to scan in Telegram on your phone (Settings > Devices), like the official desktop apps; "Log in using phone number" switches to a login code instead. Create your account and finish any email or registration steps in the official app first. Settings, the gear at the top right, shows the signed-in account, can show the frame rate (FPS) in the title bar, marked when macOS is in Low Power Mode, in which plaingram draws at most 30 frames a second, and logs out, which deletes the chats, photos and files TDLib stored for it.
 
 ## Build from source
 
@@ -57,7 +57,7 @@ cargo run -p tg-ui --features demo   # offline UI with fixture data, no account 
 cargo test --workspace               # includes a headless GPUI render of the demo screens
 ```
 
-The screenshot test (macOS only) renders off-screen through Metal and writes `target/screenshots/*.png`; it needs no Screen Recording permission. The app logs to `~/Library/Logs/plaingram.log` on macOS and `~/.local/state/plaingram/plaingram.log` on Linux.
+The screenshot test (macOS only) renders off-screen through Metal and writes `target/screenshots/*.png`; it needs no Screen Recording permission. With `PLAINGRAM_BENCH=1` plaingram scrolls the open chat up, logs how fast it draws, and quits: first unlocked from the display (frames rendered, laid out and painted back to back; the GPU's share is not included), then the frame rate shown on screen. Run it on the demo with `PLAINGRAM_BENCH=1 cargo run --release -p tg-ui --features demo`, or on your chats with `open --env PLAINGRAM_BENCH=1 target/release/plaingram.app` after `./scripts/bundle.sh`, with the window in front and the screen unlocked. The app logs to `~/Library/Logs/plaingram.log` on macOS and `~/.local/state/plaingram/plaingram.log` on Linux.
 
 To release, run `./scripts/release.sh` on a clean `main`: it bumps the patch version (or sets the one given, e.g. `./scripts/release.sh 0.2.0`), commits, tags and pushes, and the tag push builds and publishes the release. The workflow checks that the tag matches the version in `Cargo.toml`.
 
